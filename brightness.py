@@ -1,132 +1,171 @@
-import cv2
-import mediapipe as mp
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
-from math import hypot
-import screen_brightness_control as sbc
-import numpy as np
-import urllib.request, os
-from datetime import datetime
+"""Touchless Brightness: local camera processing and selected-monitor control."""
+import argparse
+from pathlib import Path
+import sys
+import time
 
-# Download model if not present
-MODEL_PATH = "hand_landmarker.task"
-if not os.path.exists(MODEL_PATH):
-    print("Downloading hand landmark model...")
-    urllib.request.urlretrieve(
-        "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
-        MODEL_PATH
-    )
-    print("Download complete!")
+from control import Controller, gesture_ratio
 
-# Setup HandLandmarker
-base_options = mp_python.BaseOptions(model_asset_path=MODEL_PATH)
-options = vision.HandLandmarkerOptions(
-    base_options=base_options,
-    num_hands=2,
-    min_hand_detection_confidence=0.75,
-    min_hand_presence_confidence=0.75,
-    min_tracking_confidence=0.75
-)
-detector = vision.HandLandmarker.create_from_options(options)
+ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 
-cap = cv2.VideoCapture(0)
 
-# Button state
-captured_msg = ""
-captured_timer = 0
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--camera', type=int, default=0)
+    parser.add_argument('--display', type=int, default=0)
+    parser.add_argument('--demo', action='store_true', help='Preview without changing brightness')
+    parser.add_argument('--list-displays', action='store_true')
+    parser.add_argument('--self-test', action='store_true', help='Check model inference without camera or display access')
+    parser.add_argument('--min', dest='minimum', type=int, default=10)
+    parser.add_argument('--max', dest='maximum', type=int, default=100)
+    parser.add_argument('--closed', type=float, default=0.15, help='Closed pinch / palm ratio')
+    parser.add_argument('--open', dest='opened', type=float, default=1.5, help='Open pinch / palm ratio')
+    parser.add_argument('--keep-brightness', action='store_true')
+    args = parser.parse_args()
+    if not 1 <= args.minimum < args.maximum <= 100:
+        parser.error('Require 1 <= min < max <= 100')
+    if not 0 <= args.closed < args.opened or not args.opened < float('inf'):
+        parser.error('Require finite 0 <= closed < open')
+    if args.camera < 0 or args.display < 0:
+        parser.error('Camera and display indices must be nonnegative')
+    return args
 
-# Button definitions [label, x, y, w, h, color]
-BTN_CAPTURE = {"label": "Capture", "x": 10,  "y": 60, "w": 120, "h": 45, "color": (34, 139, 34)}
-BTN_STOP    = {"label": "Stop",    "x": 140, "y": 60, "w": 120, "h": 45, "color": (0, 0, 200)}
 
-def draw_button(frame, btn, hover=False):
-    color = tuple(min(c + 40, 255) for c in btn["color"]) if hover else btn["color"]
-    x, y, w, h = btn["x"], btn["y"], btn["w"], btn["h"]
-    cv2.rectangle(frame, (x, y), (x + w, y + h), color, -1)
-    cv2.rectangle(frame, (x, y), (x + w, y + h), (255, 255, 255), 2)
-    text_size = cv2.getTextSize(btn["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)[0]
-    tx = x + (w - text_size[0]) // 2
-    ty = y + (h + text_size[1]) // 2
-    cv2.putText(frame, btn["label"], (tx, ty),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+def run(args):
+    import cv2
+    import mediapipe as mp
+    from mediapipe.tasks import python
+    from mediapipe.tasks.python import vision
 
-def is_hover(btn, mx, my):
-    return btn["x"] < mx < btn["x"] + btn["w"] and btn["y"] < my < btn["y"] + btn["h"]
+    if args.list_displays:
+        import screen_brightness_control as sbc
+        for index, name in enumerate(sbc.list_monitors()):
+            print(f'{index}: {name}')
+        return
+    model = ROOT / 'models' / 'hand_landmarker.task'
+    if not model.exists():
+        raise RuntimeError('Model missing. Run setup.ps1 first.')
 
-mouse_x, mouse_y = 0, 0
-click_flag = False
+    if args.self_test:
+        import numpy as np
+        options = vision.HandLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=str(model)),
+            running_mode=vision.RunningMode.VIDEO, num_hands=1)
+        with vision.HandLandmarker.create_from_options(options) as detector:
+            result = detector.detect_for_video(mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.zeros((240, 320, 3), dtype=np.uint8)), 1)
+            if result.hand_landmarks:
+                raise RuntimeError('Unexpected hand detected in blank test image.')
+        print('Native imports and model inference passed.')
+        return
 
-def mouse_callback(event, x, y, flags, param):
-    global mouse_x, mouse_y, click_flag
-    mouse_x, mouse_y = x, y
-    if event == cv2.EVENT_LBUTTONDOWN:
-        click_flag = True
+    original = None
+    if not args.demo:
+        try:
+            import screen_brightness_control as sbc
+            original = sbc.get_brightness(display=args.display)[0]
+        except Exception as exc:
+            raise RuntimeError('Cannot read selected display. Try --list-displays or --demo. ' + str(exc)) from exc
 
-cv2.namedWindow('Brightness Control')
-cv2.setMouseCallback('Brightness Control', mouse_callback)
+    controller = Controller(args.minimum, args.maximum, args.closed, args.opened)
+    cap = cv2.VideoCapture(args.camera)
+    detector = None
+    changed = False
+    paused = True
+    error = ''
+    window = 'Touchless Brightness'
+    try:
+        if not cap.isOpened():
+            raise RuntimeError('Camera unavailable. Close other camera apps or try --camera 1.')
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 960)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 540)
+        detector = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=str(model)),
+            running_mode=vision.RunningMode.VIDEO, num_hands=1,
+            min_hand_detection_confidence=0.7, min_hand_presence_confidence=0.7,
+            min_tracking_confidence=0.7))
+        cv2.namedWindow(window)
+        previous = time.monotonic()
+        timestamp = -1
+        fps = 0.0
+        value = original if original is not None else 50
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError('Camera stopped delivering frames. Reconnect it and restart.')
+            frame = cv2.flip(frame, 1)
+            height, width = frame.shape[:2]
+            now = time.monotonic()
+            fps = fps * 0.9 + 0.1 / max(now - previous, 0.001)
+            previous = now
+            timestamp = max(timestamp + 1, int(now * 1000))
+            result = detector.detect_for_video(mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), timestamp)
+            tracking = False
+            if result.hand_landmarks:
+                points = result.hand_landmarks[0]
+                ratio = gesture_ratio(points, width, height)
+                tracking = ratio is not None
+                for point in points:
+                    cv2.circle(frame, (int(point.x * width), int(point.y * height)), 4, (130, 240, 140), -1)
+                p1, p2 = [(int(points[i].x * width), int(points[i].y * height)) for i in (4, 8)]
+                cv2.line(frame, p1, p2, (255, 220, 90), 3)
+                if tracking and not paused:
+                    value = controller.update(ratio)
+                    if not args.demo and controller.due(value, now):
+                        try:
+                            changed = True
+                            sbc.set_brightness(value, display=args.display)
+                            controller.mark_sent(value, now)
+                        except Exception as exc:
+                            print(f'Brightness control failed: {exc}', file=sys.stderr)
+                            error = 'Display write failed. SPACE to retry; Q to exit.'
+                            paused = True
+            if not tracking or paused:
+                controller.reset()
 
-while True:
-    _, frame = cap.read()
-    frame = cv2.flip(frame, 1)
-    height, width, _ = frame.shape
+            status = 'PAUSED' if paused else ('TRACKING' if tracking else 'SHOW ONE HAND')
+            mode = 'DEMO' if args.demo else f'DISPLAY {args.display}'
+            cv2.rectangle(frame, (0, 0), (width, 110), (28, 24, 22), -1)
+            cv2.putText(frame, 'TOUCHLESS / BRIGHTNESS', (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (245, 245, 245), 2)
+            cv2.putText(frame, f'{mode}  |  {status}  |  Target {value}%  |  {fps:.0f} FPS',
+                        (20, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (130, 240, 140), 1)
+            cv2.rectangle(frame, (20, 83), (width - 20, 96), (70, 65, 60), -1)
+            cv2.rectangle(frame, (20, 83), (20 + int((width - 40) * value / 100), 96), (130, 240, 140), -1)
+            cv2.rectangle(frame, (0, height - 55), (width, height), (28, 24, 22), -1)
+            cv2.putText(frame, error or 'Pinch thumb + index: dim / spread: brighten', (15, height - 32),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1)
+            cv2.putText(frame, 'SPACE: start/pause   Q / ESC: quit', (15, height - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1)
+            cv2.imshow(window, frame)
+            key = cv2.waitKey(1) & 0xff
+            if key in (ord('q'), 27) or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                break
+            if key == 32:
+                paused = not paused
+                error = ''
+                controller.reset()
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        try:
+            if detector:
+                detector.close()
+        finally:
+            if changed and original is not None and not args.keep_brightness:
+                try:
+                    sbc.set_brightness(original, display=args.display)
+                except Exception as exc:
+                    print(f'Could not restore brightness: {exc}', file=sys.stderr)
 
-    # Convert to MediaPipe Image
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-    # Detect hands
-    result = detector.detect(mp_image)
-
-    if result.hand_landmarks:
-        for hand_landmarks in result.hand_landmarks:
-            for lm in hand_landmarks:
-                cx, cy = int(lm.x * width), int(lm.y * height)
-                cv2.circle(frame, (cx, cy), 4, (0, 255, 0), cv2.FILLED)
-
-            x_1 = int(hand_landmarks[4].x * width)
-            y_1 = int(hand_landmarks[4].y * height)
-            x_2 = int(hand_landmarks[8].x * width)
-            y_2 = int(hand_landmarks[8].y * height)
-
-            cv2.circle(frame, (x_1, y_1), 7, (255, 0, 0), cv2.FILLED)
-            cv2.circle(frame, (x_2, y_2), 7, (255, 0, 0), cv2.FILLED)
-            cv2.line(frame, (x_1, y_1), (x_2, y_2), (0, 255, 0), 3)
-
-            L = hypot(x_2 - x_1, y_2 - y_1)
-            b_level = np.interp(L, [15, 220], [0, 100])
-            sbc.set_brightness(int(b_level))
-
-            cv2.putText(frame, f'Brightness: {int(b_level)}%',
-                        (10, 40), cv2.FONT_HERSHEY_SIMPLEX,
-                        0.8, (0, 255, 0), 2)
-
-    # Draw buttons with hover effect
-    draw_button(frame, BTN_CAPTURE, hover=is_hover(BTN_CAPTURE, mouse_x, mouse_y))
-    draw_button(frame, BTN_STOP,    hover=is_hover(BTN_STOP,    mouse_x, mouse_y))
-
-    # Handle clicks
-    if click_flag:
-        if is_hover(BTN_CAPTURE, mouse_x, mouse_y):
-            filename = f"capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-            cv2.imwrite(filename, frame)
-            captured_msg = f"Saved: {filename}"
-            captured_timer = 60  # show message for ~2 seconds
-            print(f"Screenshot saved: {filename}")
-
-        elif is_hover(BTN_STOP, mouse_x, mouse_y):
-            break
-
-        click_flag = False
-
-    # Show capture confirmation message
-    if captured_timer > 0:
-        cv2.putText(frame, captured_msg, (10, height - 20),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        captured_timer -= 1
-
-    cv2.imshow('Brightness Control', frame)
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+if __name__ == '__main__':
+    try:
+        run(arguments())
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        print(f'Error: {exc}', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,27 @@
+name: Build Windows app
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Install and download model
+        shell: pwsh
+        run: ./setup.ps1
+      - name: Build and test executable
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TouchlessBrightness-Windows
+          path: dist/TouchlessBrightness-Windows.zip
+          if-no-files-found: error
